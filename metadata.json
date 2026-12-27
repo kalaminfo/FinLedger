@@ -1,0 +1,6 @@
+{
+  "name": "FinLedger Query & Invoice Suite",
+  "description": "Corporate supplier invoice, SQL unposted transaction dispatch, PDF documentation, and query follow-up management suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
