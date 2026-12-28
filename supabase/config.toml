@@ -1,0 +1,8 @@
+# Supabase Edge Functions gateway settings for FinLedger
+# Allows publishable keys (`sb_publishable_...`) cleanly while functions enforce strict auth internally.
+
+[functions.username-login]
+verify_jwt = false
+
+[functions.admin-users]
+verify_jwt = false
