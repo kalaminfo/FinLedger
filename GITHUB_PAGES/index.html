@@ -7,7 +7,7 @@
   <script>
     /* ==========================================================================
        FINLEDGER SUPABASE PUBLIC CONFIGURATION (GitHub Pages: index.html)
-       Paste your Supabase Publishable Key below. This is a browser-safe public key; never use a Secret/service_role key.
+       Replace the key value below only if you rotate your Supabase Publishable Key.
        Marker: PASTE_YOUR_SUPABASE_PUBLISHABLE_KEY_HERE
        (Safe public client key for browsers with RLS — NEVER put service_role here.)
        ========================================================================== */
@@ -3499,8 +3499,8 @@
         window.supabase &&
         SUPABASE_URL &&
         k &&
-        !/^PASTE_/i.test(k) &&
-        !k.includes('YOUR_SUPABASE_')
+        !k.includes('YOUR_SUPABASE_') &&
+        !k.includes('PASTE_YOUR_SUPABASE_')
       );
     }
 
@@ -3620,7 +3620,9 @@
         WB.basketFiles = (data || []).filter(bf => bf.status !== 'assigned').map(sbMapSharedBasketFile);
         render();
       } catch (e) {
-        console.warn('[FinLedger Shared Basket] Refresh failed:', e && e.message);
+        console.error('[FinLedger Shared Basket] Refresh failed:', e);
+        SYNC_NOTICE = 'Basket could not be loaded from Supabase: ' + ((e && e.message) || String(e));
+        render();
       }
     }
 
@@ -4169,32 +4171,43 @@
     }
 
     async function sbUploadBasketFile(file, meta) {
-      if (!file) throw new Error('Choose a file first.');
+      if (!file) throw new Error('No file selected.');
+      if (file.size > 20971520) throw new Error(file.name + ' exceeds 20 MB limit.');
+      const allowedExt = ['.pdf', '.xlsx', '.xls', '.csv', '.doc', '.docx', '.png', '.jpg', '.jpeg', '.webp', '.txt'];
+      const low = file.name.toLowerCase();
+      if (!allowedExt.some(ext => low.endsWith(ext))) {
+        throw new Error('Unsupported file type: ' + file.name);
+      }
       const sb = getSbClient();
-      if (!sb || !CURRENT_USER) throw new Error('Supabase is not configured or you are signed out. Add the Publishable Key, sign in, then upload again.');
-      const company = meta && meta.company ? String(meta.company).trim() : '';
-      const supplier = meta && meta.supplier ? String(meta.supplier).trim() : '';
+      if (!sb || !CURRENT_USER || !CURRENT_USER.id) {
+        throw new Error('يجب تسجيل الدخول والاتصال بـ Supabase قبل رفع الملفات. لم تتم إضافة الملف إلى Basket.');
+      }
+
+      const company = (meta && meta.company ? String(meta.company).trim() : '');
+      const supplier = (meta && meta.supplier ? String(meta.supplier).trim() : '');
       const id = 'bsk-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
       const fType = detectBasketFileType(file.name, file.type);
       const mime = file.type || (fType === 'pdf' ? 'application/pdf' : 'application/octet-stream');
-      const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      const nowIso = new Date().toISOString();
       let pdfId = '';
       let storagePath = 'basket/' + id + '_' + safeName;
-      let uploadedObject = false;
-      let pdfMetadataCreated = false;
+      let storageUploaded = false;
+      let pdfMetadataInserted = false;
 
       try {
         if (fType === 'pdf') {
           const pMeta = await sbUploadPdfFile(file, 'Basket');
           pdfId = pMeta.pdfId;
           storagePath = pMeta.storagePath;
-          pdfMetadataCreated = true;
+          storageUploaded = true;
+          pdfMetadataInserted = true;
         } else {
-          const { error: upErr } = await sb.storage.from('finledger-pdfs')
+          const { error: upErr } = await sb.storage
+            .from('finledger-pdfs')
             .upload(storagePath, file, { contentType: mime, upsert: false });
           if (upErr) throw new Error('Storage upload failed: ' + upErr.message);
-          uploadedObject = true;
+          storageUploaded = true;
         }
 
         const payload = {
@@ -4212,12 +4225,10 @@
         };
         if (company) payload.company = company;
         if (supplier) payload.supplier = supplier;
-        const { error: insErr } = await sbInsertWithSchemaFallback(sb, 'basket_files', [payload]);
-        if (insErr) throw new Error('File uploaded but basket registration failed: ' + insErr.message);
 
-        const objUrl = URL.createObjectURL(file);
-        PDF_MEM_CACHE[id] = objUrl;
-        if (pdfId) PDF_MEM_CACHE[pdfId] = objUrl;
+        const { error: insErr } = await sbInsertWithSchemaFallback(sb, 'basket_files', [payload]);
+        if (insErr) throw new Error('تم رفع الملف إلى Storage لكن تعذر تسجيله في Basket: ' + insErr.message);
+
         const item = {
           id,
           fileName: file.name,
@@ -4237,18 +4248,13 @@
         WB.basketFiles = [item].concat(WB.basketFiles || []);
         return item;
       } catch (e) {
-        // Do not leave an orphaned Storage object/PDF metadata when basket registration fails.
-        try {
-          if (storagePath && (uploadedObject || pdfMetadataCreated)) {
-            await sb.storage.from('finledger-pdfs').remove([storagePath]);
-          }
-          if (pdfId && pdfMetadataCreated) {
-            await sb.from('pdf_documents').delete().eq('id', pdfId);
-            delete PDF_META_MAP[pdfId];
-            delete PDF_MEM_CACHE[pdfId];
-          }
-        } catch (cleanupError) {
-          console.warn('[FinLedger Basket] Cleanup after failed upload:', cleanupError);
+        // Never show an item in Basket as uploaded unless both Storage and basket_files succeeded.
+        if (storageUploaded) {
+          try { await sb.storage.from('finledger-pdfs').remove([storagePath]); } catch (_) {}
+        }
+        if (pdfMetadataInserted && pdfId) {
+          try { await sb.from('pdf_documents').delete().eq('id', pdfId); } catch (_) {}
+          delete PDF_META_MAP[pdfId];
         }
         throw e;
       }
@@ -4349,12 +4355,7 @@
         uploaded_by_user_id: CURRENT_USER.id
       };
       const { error: metaErr } = await sb.from('pdf_documents').insert(metaRow);
-      if (metaErr) {
-        try { await sb.storage.from('finledger-pdfs').remove([storagePath]); } catch (cleanupError) {
-          console.warn('[FinLedger PDF] Storage cleanup failed:', cleanupError);
-        }
-        throw new Error('PDF metadata error: ' + metaErr.message);
-      }
+      if (metaErr) throw new Error('PDF metadata error: ' + metaErr.message);
 
       PDF_META_MAP[pdfId] = metaRow;
       const objUrl = URL.createObjectURL(file);
