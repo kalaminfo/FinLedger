@@ -383,6 +383,8 @@
     let USERS = [];
     let SAVED_UI = Object.assign({}, INITIAL_UI_STATE);
     let CURRENT_USER = null;
+    let SHARED_BASKET_CHANNEL = null;
+    let SHARED_BASKET_REFRESH_TIMER = null;
     let ACTIVE_SCREEN = SAVED_UI.activeScreen || 'dashboard';
     let MENU_OPEN = false;
     let MENU_PINNED = false;
@@ -3591,6 +3593,52 @@
       return s;
     }
 
+    // Shared Document Basket: every active signed-in user sees files uploaded by others.
+    function sbMapSharedBasketFile(bf) {
+      return {
+        id: bf.id,
+        fileName: bf.file_name || bf.original_filename || 'file',
+        fileType: bf.file_kind || bf.file_type || 'other',
+        mimeType: bf.mime_type || 'application/octet-stream',
+        sizeBytes: Number(bf.byte_size || 0),
+        storagePath: bf.storage_path || '',
+        pdfId: bf.pdf_id || '',
+        uploadedBy: bf.uploaded_by || '',
+        uploadedAt: bf.created_at || bf.uploaded_at || '',
+        status: 'pending',
+        assignedKind: '',
+        assignedRef: ''
+      };
+    }
+
+    async function sbRefreshSharedBasketFiles() {
+      const sb = getSbClient();
+      if (!sb || !CURRENT_USER || SUPABASE_LOADING) return;
+      try {
+        const { data, error } = await sb.from('basket_files').select('*').order('created_at', { ascending: false });
+        if (error) throw error;
+        WB.basketFiles = (data || []).filter(bf => bf.status !== 'assigned').map(sbMapSharedBasketFile);
+        render();
+      } catch (e) {
+        console.warn('[FinLedger Shared Basket] Refresh failed:', e && e.message);
+      }
+    }
+
+    function sbSubscribeSharedBasketFiles() {
+      const sb = getSbClient();
+      if (!sb || !CURRENT_USER) return;
+      if (SHARED_BASKET_CHANNEL) {
+        try { sb.removeChannel(SHARED_BASKET_CHANNEL); } catch (e) {}
+        SHARED_BASKET_CHANNEL = null;
+      }
+      SHARED_BASKET_CHANNEL = sb.channel('finledger-shared-basket-files')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'basket_files' }, () => {
+          if (SHARED_BASKET_REFRESH_TIMER) clearTimeout(SHARED_BASKET_REFRESH_TIMER);
+          SHARED_BASKET_REFRESH_TIMER = setTimeout(() => sbRefreshSharedBasketFiles(), 350);
+        })
+        .subscribe();
+    }
+
     async function sbLoadAllFromDatabase() {
       const sb = getSbClient();
       if (!sb || !CURRENT_USER) return;
@@ -3915,22 +3963,7 @@
           querySeqCounter: Math.max(0, Number(appSet.query_seq_counter || 1) - 1),
           requestSeqCounter: Math.max(0, Number(appSet.request_seq_counter || 1) - 1),
           basketFiles: (basketRes && Array.isArray(basketRes.data) && !basketRes.error)
-            ? basketRes.data
-                .filter(bf => bf.status !== 'assigned')
-                .map(bf => ({
-                  id: bf.id,
-                  fileName: bf.file_name || bf.original_filename || 'file',
-                  fileType: bf.file_kind || bf.file_type || 'other',
-                  mimeType: bf.mime_type || 'application/octet-stream',
-                  sizeBytes: Number(bf.byte_size || 0),
-                  storagePath: bf.storage_path || '',
-                  pdfId: bf.pdf_id || '',
-                  uploadedBy: bf.uploaded_by || '',
-                  uploadedAt: bf.created_at || bf.uploaded_at || '',
-                  status: 'pending',
-                  assignedKind: '',
-                  assignedRef: ''
-                }))
+            ? basketRes.data.filter(bf => bf.status !== 'assigned').map(sbMapSharedBasketFile)
             : (Array.isArray(WB && WB.basketFiles) ? WB.basketFiles.filter(bf => bf.status !== 'assigned') : [])
         };
 
@@ -4007,6 +4040,7 @@
       else ACTIVE_SCREEN = canAccess('dashboard') ? 'dashboard' : (perms[0] || 'dashboard');
 
       await sbLoadAllFromDatabase();
+      sbSubscribeSharedBasketFiles();
     }
 
     async function sbAuthenticateByUsername(username, password) {
@@ -5276,6 +5310,11 @@
 
     async function sbLogout() {
       const sb = getSbClient();
+      if (SHARED_BASKET_CHANNEL && sb) {
+        try { await sb.removeChannel(SHARED_BASKET_CHANNEL); } catch (e) {}
+        SHARED_BASKET_CHANNEL = null;
+      }
+      if (SHARED_BASKET_REFRESH_TIMER) { clearTimeout(SHARED_BASKET_REFRESH_TIMER); SHARED_BASKET_REFRESH_TIMER = null; }
       if (sb) {
         try { await sb.auth.signOut(); } catch (e) {}
       }
